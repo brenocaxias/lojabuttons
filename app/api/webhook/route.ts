@@ -1,6 +1,8 @@
 import { MercadoPagoConfig, Payment } from 'mercadopago';
 import { NextResponse } from 'next/server';
 import nodemailer from 'nodemailer';
+import { formatarReais } from '@/lib/pedido';
+import { emailValido, escaparHtml } from '@/lib/validacao';
 
 const client = new MercadoPagoConfig({ accessToken: process.env.MP_ACCESS_TOKEN! });
 
@@ -12,89 +14,77 @@ const transporter = nodemailer.createTransport({
   },
 });
 
+// Evita e-mails repetidos para o mesmo pagamento. É só em memória: vale enquanto
+// a instância do servidor estiver ativa. Uma garantia real exige um banco de dados.
+const jaAvisados = new Set<string>();
+
 export async function POST(request: Request) {
-  try {
-    const url = new URL(request.url);
-    const id = url.searchParams.get("id") || url.searchParams.get("data.id");
+  const params = new URL(request.url).searchParams;
+  const body = await request.json().catch(() => null);
 
-    if (!id) {
-       // Tenta pegar do corpo da requisição se não vier na URL
-       try {
-         const body = await request.json();
-         if (body?.data?.id) return await verificarPagamento(body.data.id);
-       } catch (e) { /* corpo vazio */ }
-       
-       return NextResponse.json({ status: 'Sem ID' });
-    }
+  // Ignora notificações que não são de pagamento (ex.: merchant_order)
+  const topico = params.get('type') || params.get('topic') || body?.type;
+  if (topico && topico !== 'payment') return NextResponse.json({ status: 'ignorado' });
 
-    return await verificarPagamento(id);
+  const id = String(params.get('data.id') || params.get('id') || body?.data?.id || '');
+  if (!/^\d+$/.test(id)) return NextResponse.json({ status: 'Sem ID' });
 
-  } catch (error: any) {
-    console.error("❌ Erro no Webhook:", error);
-    return NextResponse.json({ status: 'erro', details: error.message }, { status: 500 });
-  }
+  return verificarPagamento(id);
 }
 
 async function verificarPagamento(paymentId: string) {
-    try {
-        const payment = new Payment(client);
-        const dadosPagamento = await payment.get({ id: paymentId });
-        
-        console.log(`💰 Status ${paymentId}: ${dadosPagamento.status}`);
+  try {
+    // O status vem sempre da API do Mercado Pago, nunca da notificação
+    const dadosPagamento = await new Payment(client).get({ id: paymentId });
 
-        if (dadosPagamento.status === 'approved') {
-            
-            // Tenta pegar o email de vários lugares para garantir
-            // Prioridade: Metadata (onde acabamos de salvar) > Payer > Additional Info
-            const emailCliente = 
-                dadosPagamento.metadata?.email_cliente || 
-                dadosPagamento.payer?.email || 
-                (dadosPagamento as any).additional_info?.payer?.email;
+    console.log(`💰 Status ${paymentId}: ${dadosPagamento.status}`);
 
-            const nomeCliente = 
-                dadosPagamento.metadata?.nome_cliente || 
-                dadosPagamento.payer?.first_name || 
-                "Cliente";
+    if (dadosPagamento.status === 'approved' && !jaAvisados.has(paymentId)) {
+      // Prioridade: metadata (salvo na criação do pagamento) > payer
+      const emailCliente: string = dadosPagamento.metadata?.email_cliente || dadosPagamento.payer?.email || '';
+      const nomeCliente: string =
+        dadosPagamento.metadata?.nome_cliente || dadosPagamento.payer?.first_name || 'Cliente';
+      const valorPago = dadosPagamento.transaction_amount ?? 0;
 
-            const valorPago = dadosPagamento.transaction_amount;
+      if (emailValido(emailCliente)) {
+        const htmlEmailAprovado = `
+          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #eee; border-radius: 10px; overflow: hidden;">
+            <div style="background-color: #2a9d8f; padding: 20px; text-align: center; color: white;">
+              <h1>Pagamento Confirmado! 🎉</h1>
+            </div>
+            <div style="padding: 20px; color: #333;">
+              <h2>Olá, ${escaparHtml(nomeCliente)}!</h2>
+              <p>O Mercado Pago confirmou seu pagamento de <strong>${formatarReais(valorPago)}</strong>.</p>
+              <p>Seu pedido está sendo processado.</p>
+              <br>
+              <p style="text-align: center; color: #888; font-size: 12px;">Buttons Express</p>
+            </div>
+          </div>
+        `;
 
-            console.log(`📧 Tentando enviar para: [${emailCliente}]`);
-
-            // TRAVA DE SEGURANÇA: Só tenta enviar se tiver um email válido
-            if (emailCliente && emailCliente.includes('@')) {
-                
-                const htmlEmailAprovado = `
-                  <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #eee; border-radius: 10px; overflow: hidden;">
-                    <div style="background-color: #2a9d8f; padding: 20px; text-align: center; color: white;">
-                       <h1>Pagamento Confirmado! 🎉</h1>
-                    </div>
-                    <div style="padding: 20px; color: #333;">
-                      <h2>Olá, ${nomeCliente}!</h2>
-                      <p>O Mercado Pago confirmou seu pagamento de <strong>R$ ${valorPago?.toFixed(2)}</strong>.</p>
-                      <p>Seu pedido está sendo processado.</p>
-                      <br>
-                      <p style="text-align: center; color: #888; font-size: 12px;">Buttons Express</p>
-                    </div>
-                  </div>
-                `;
-
-                await transporter.sendMail({
-                    from: `"Buttons Express" <${process.env.EMAIL_USER}>`,
-                    to: emailCliente,
-                    subject: `Aprovado! Pedido #${paymentId} confirmado ✅`,
-                    html: htmlEmailAprovado,
-                });
-                console.log(`✅ Email enviado com sucesso para ${emailCliente}`);
-                
-            } else {
-                console.warn(`⚠️ ALERTA: Pagamento aprovado, mas e-mail não encontrado. Metadata:`, dadosPagamento.metadata);
-            }
+        // Marca antes de enviar, para duas notificações simultâneas não duplicarem
+        jaAvisados.add(paymentId);
+        try {
+          await transporter.sendMail({
+            from: `"Buttons Express" <${process.env.EMAIL_USER}>`,
+            to: emailCliente,
+            subject: `Aprovado! Pedido #${paymentId} confirmado ✅`,
+            html: htmlEmailAprovado,
+          });
+        } catch (emailError) {
+          jaAvisados.delete(paymentId);
+          throw emailError;
         }
-
-        return NextResponse.json({ status: 'ok', novoStatus: dadosPagamento.status });
-
-    } catch (error) {
-        console.error("Erro ao verificar pagamento:", error);
-        return NextResponse.json({ status: 'erro ao consultar mp' }, { status: 500 });
+        console.log(`✅ Confirmação enviada para o pagamento ${paymentId}`);
+      } else {
+        console.warn(`⚠️ Pagamento ${paymentId} aprovado, mas sem e-mail válido.`);
+      }
     }
+
+    return NextResponse.json({ status: 'ok', novoStatus: dadosPagamento.status });
+  } catch (error) {
+    console.error('Erro ao processar notificação:', error);
+    // Status 500 faz o Mercado Pago tentar de novo
+    return NextResponse.json({ status: 'erro' }, { status: 500 });
+  }
 }
