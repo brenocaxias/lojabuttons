@@ -1,30 +1,40 @@
 "use client";
 
 import { useSyncExternalStore } from "react";
-import { itemValido, quantidadeValida, type ItemPedido } from "@/lib/pedido";
+import { QTD_MAXIMA_POR_ITEM } from "@/src/data/catalog";
+import { itemSchema, type ItemPedido } from "@/src/lib/schema";
 
-export interface ItemCarrinho extends ItemPedido {
+export interface ImagemEnviada {
   id: string;
-  nome: string;
-  detalhes: string;
+  miniatura: string; // data URL pequena, para o carrinho sobreviver ao recarregar
 }
 
-// Carrinho salvo no navegador, para não se perder ao recarregar a página.
-// Dados pessoais (nome, CPF, e-mail) de propósito não são salvos.
-const CHAVE = "buttons-express:carrinho";
+export interface ItemCarrinho {
+  id: string;
+  pedido: ItemPedido;
+  imagem?: ImagemEnviada;
+}
+
+// Carrinho salvo no navegador. Dados pessoais de propósito não são salvos.
+// v2: o formato antigo (catálogo anterior) é ignorado.
+const CHAVE = "buttons-express:carrinho:v2";
 const VAZIO: ItemCarrinho[] = [];
 const ouvintes = new Set<() => void>();
 let cache: ItemCarrinho[] | null = null;
 
+function itemSalvoValido(item: ItemCarrinho) {
+  const imagemOk =
+    !item?.imagem ||
+    (item.imagem.id === item.pedido?.imagemId &&
+      typeof item.imagem.miniatura === "string" &&
+      item.imagem.miniatura.startsWith("data:image/"));
+  return typeof item?.id === "string" && itemSchema.safeParse(item.pedido).success && imagemOk;
+}
+
 function carregar(): ItemCarrinho[] {
   try {
     const salvo: unknown = JSON.parse(localStorage.getItem(CHAVE) || "[]");
-    if (!Array.isArray(salvo)) return VAZIO;
-    return salvo.filter(
-      (item): item is ItemCarrinho =>
-        itemValido(item) &&
-        ["id", "nome", "detalhes"].every((campo) => typeof (item as unknown as Record<string, unknown>)[campo] === "string"),
-    );
+    return Array.isArray(salvo) ? (salvo as ItemCarrinho[]).filter(itemSalvoValido) : VAZIO;
   } catch {
     return VAZIO;
   }
@@ -40,7 +50,7 @@ function salvar(itens: ItemCarrinho[]) {
   try {
     localStorage.setItem(CHAVE, JSON.stringify(itens));
   } catch {
-    // Sem armazenamento (modo privado): o carrinho segue só em memória
+    // Sem armazenamento (modo privado ou cheio): o carrinho segue só em memória
   }
   ouvintes.forEach((avisar) => avisar());
 }
@@ -69,8 +79,8 @@ export function useCarrinho() {
       salvar([...ler(), { ...item, id }]);
     },
     mudarQuantidade(id: string, quantidade: number) {
-      if (!quantidadeValida(quantidade)) return;
-      salvar(ler().map((item) => (item.id === id ? { ...item, quantidade } : item)));
+      if (!Number.isInteger(quantidade) || quantidade < 1 || quantidade > QTD_MAXIMA_POR_ITEM) return;
+      salvar(ler().map((item) => (item.id === id ? { ...item, pedido: { ...item.pedido, quantidade } } : item)));
     },
     remover(id: string) {
       salvar(ler().filter((item) => item.id !== id));

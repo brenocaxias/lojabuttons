@@ -1,4 +1,4 @@
-import { mascararCpf } from "@/lib/validacao";
+import { mascararCpf } from "@/src/lib/validacao";
 
 export interface Cliente {
   nome: string;

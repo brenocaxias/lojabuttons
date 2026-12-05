@@ -1,8 +1,10 @@
 import { MercadoPagoConfig, Payment } from 'mercadopago';
 import { NextResponse } from 'next/server';
 import nodemailer from 'nodemailer';
-import { formatarReais } from '@/lib/pedido';
-import { emailValido, escaparHtml } from '@/lib/validacao';
+import { enderecoDaImagem } from '@/src/lib/armazenamento';
+import { idDoCaminho, type MetadataPedido } from '@/src/lib/metadata';
+import { formatarReais } from '@/src/lib/pricing';
+import { emailValido, escaparHtml } from '@/src/lib/validacao';
 
 const client = new MercadoPagoConfig({ accessToken: process.env.MP_ACCESS_TOKEN! });
 
@@ -29,10 +31,10 @@ export async function POST(request: Request) {
   const id = String(params.get('data.id') || params.get('id') || body?.data?.id || '');
   if (!/^\d+$/.test(id)) return NextResponse.json({ status: 'Sem ID' });
 
-  return verificarPagamento(id);
+  return verificarPagamento(id, process.env.NEXT_PUBLIC_SITE_URL || new URL(request.url).origin);
 }
 
-async function verificarPagamento(paymentId: string) {
+async function verificarPagamento(paymentId: string, origem: string) {
   try {
     // O status vem sempre da API do Mercado Pago, nunca da notificação
     const dadosPagamento = await new Payment(client).get({ id: paymentId });
@@ -76,6 +78,7 @@ async function verificarPagamento(paymentId: string) {
           throw emailError;
         }
         console.log(`✅ Confirmação enviada para o pagamento ${paymentId}`);
+        await avisarLoja(paymentId, dadosPagamento.metadata, valorPago, origem);
       } else {
         console.warn(`⚠️ Pagamento ${paymentId} aprovado, mas sem e-mail válido.`);
       }
@@ -86,5 +89,42 @@ async function verificarPagamento(paymentId: string) {
     console.error('Erro ao processar notificação:', error);
     // Status 500 faz o Mercado Pago tentar de novo
     return NextResponse.json({ status: 'erro' }, { status: 500 });
+  }
+}
+
+// Cópia do pedido pago para a loja, a partir do resumo salvo junto com o pagamento.
+// Os links das imagens são gerados aqui, na hora de montar o e-mail.
+async function avisarLoja(paymentId: string, metadata: unknown, valor: number, origem: string) {
+  const dados = (metadata ?? {}) as Partial<MetadataPedido>;
+  if (!dados.pedido || !Array.isArray(dados.itens)) return;
+
+  try {
+    const itens = await Promise.all(
+      dados.itens.map(async (item) => {
+        const id = idDoCaminho(item.f);
+        // Falha ao gerar um link não pode impedir o aviso de pagamento
+        const link = id ? await enderecoDaImagem(id, origem).catch(() => null) : null;
+        const arquivo = link
+          ? `<br><a href="${escaparHtml(link)}">Ver imagem enviada</a>`
+          : item.f
+            ? `<br>Imagem: ${escaparHtml(String(item.f))}`
+            : '';
+        const tema = item.t ? ` - Tema: ${escaparHtml(String(item.t))}` : '';
+        return `<li>${escaparHtml(String(item.d ?? ''))}${tema}${arquivo}</li>`;
+      }),
+    );
+    const omitidos = dados.itens_omitidos
+      ? `<p>Mais ${Number(dados.itens_omitidos)} itens: veja o e-mail "Novo pedido ${escaparHtml(dados.pedido)}".</p>`
+      : '';
+
+    await transporter.sendMail({
+      from: `"Buttons Express" <${process.env.EMAIL_USER}>`,
+      to: process.env.EMAIL_LOJA || process.env.EMAIL_USER,
+      subject: `PAGO: pedido ${dados.pedido} ✅`,
+      html: `<h2>Pedido ${escaparHtml(dados.pedido)} pago</h2><p>${escaparHtml(String(dados.nome_cliente ?? ''))} - ${escaparHtml(String(dados.endereco ?? ''))}</p><ul>${itens.join('')}</ul>${omitidos}<p><strong>${formatarReais(valor)}</strong> (pagamento ${paymentId})<br>${escaparHtml(String(dados.entrega ?? ''))}</p>`,
+    });
+  } catch (error) {
+    // O cliente já foi avisado: não pede reenvio ao Mercado Pago por causa desta cópia
+    console.error('⚠️ Erro ao avisar a loja:', error);
   }
 }

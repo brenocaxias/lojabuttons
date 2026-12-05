@@ -6,39 +6,16 @@ import DadosCliente, { type Cliente } from "./components/DadosCliente";
 import Finalizacao, { type Pix, type TipoEntrega } from "./components/Finalizacao";
 import Galeria from "./components/Galeria";
 import Navbar from "./components/Navbar";
-import ProdutoCard, { type Produto } from "./components/ProdutoCard";
+import ProdutoCard from "./components/ProdutoCard";
 import { useCarrinho, type ItemCarrinho } from "./hooks/useCarrinho";
-import {
-  ACEITANDO_PEDIDOS_AUTOMATICOS,
-  LIMITE_AUTOMATICO,
-  calcularTotal,
-  contarBotoes,
-  formatarReais,
-} from "@/lib/pedido";
-import { cpfValido, emailValido } from "@/lib/validacao";
+import { ACEITANDO_PEDIDOS_AUTOMATICOS, LIMITE_AUTOMATICO, PRODUTOS, PRODUTOS_IDS } from "@/src/data/catalog";
+import { calcularPrevisaoEntrega } from "@/src/lib/entrega";
+import { calcularSubtotal, calcularTotal, contarUnidades, descreverItem, formatarReais, nomeDoItem } from "@/src/lib/pricing";
+import { cpfValido, emailValido } from "@/src/lib/validacao";
 
 const NUMERO_WHATSAPP = "5588997274467";
 
-const produtos: Produto[] = [
-  {
-    id: 1,
-    nome: "Encomenda Personalizada",
-    categoria: "Você Manda, a Gente Faz!",
-    descricao: "Envie sua arte, foto ou logo e transformamos em buttons incríveis.",
-    imagem: "/custom.jpg",
-    tipo: "personalizado",
-    destaque: false,
-  },
-  {
-    id: 2,
-    nome: "Caixinha Surpresa",
-    categoria: "Kit Mágico (5 Buttons)",
-    descricao: "Um kit com 5 buttons surpresa. Quanto mais kits você leva, maior o desconto!",
-    imagem: "/imagemcaixasurpresa.jpg",
-    tipo: "surpresa",
-    destaque: true,
-  },
-];
+const sortearCodigo = () => `#${Math.floor(Math.random() * 10000).toString().padStart(4, "0")}`;
 
 function rolarPara(id: string) {
   document.getElementById(id)?.scrollIntoView({ behavior: "smooth" });
@@ -57,18 +34,19 @@ export default function Home() {
   const [concluido, setConcluido] = useState(false);
   const timerToast = useRef<ReturnType<typeof setTimeout>>(undefined);
 
-  const qtdBotoes = contarBotoes(itens);
-  const total = calcularTotal(itens);
-  const temPersonalizado = itens.some((item) => item.tipo === "personalizado");
-  const modoOrcamento = tipoEntrega === "entrega" || !ACEITANDO_PEDIDOS_AUTOMATICOS || qtdBotoes > LIMITE_AUTOMATICO;
+  const pedidos = itens.map((item) => item.pedido);
+  const qtdUnidades = contarUnidades(pedidos);
+  const total = calcularTotal(pedidos);
+  const faltaImagem = itens.some((item) => !item.imagem);
+  const modoOrcamento = tipoEntrega === "entrega" || !ACEITANDO_PEDIDOS_AUTOMATICOS || qtdUnidades > LIMITE_AUTOMATICO;
+  // Só aparece com itens no carrinho, que existem apenas no navegador (sem divergência com o HTML do servidor)
+  const previsaoEntrega = itens.length ? calcularPrevisaoEntrega(new Date()) : "";
 
   // Um PIX só vale para o carrinho e os dados com que foi gerado: se algo mudar, ele some.
   const chavePedido = JSON.stringify([
     codigo,
-    itens.map((item) => [item.tipo, item.quantidade]),
-    cliente.nome,
-    cliente.email,
-    cliente.cpf,
+    pedidos,
+    cliente,
   ]);
   const pix = pixGerado?.chave === chavePedido ? pixGerado : null;
 
@@ -81,7 +59,7 @@ export default function Home() {
   function adicionarAoCarrinho(item: Omit<ItemCarrinho, "id">) {
     carrinho.adicionar(item);
     setConcluido(false);
-    mostrarAviso(`+ ${item.quantidade}x ${item.nome} adicionado!`, "sucesso");
+    mostrarAviso(`+ ${item.pedido.quantidade}x ${nomeDoItem(item.pedido)} adicionado!`, "sucesso");
   }
 
   function validarDados() {
@@ -105,7 +83,7 @@ export default function Home() {
   function gerarProtocolo() {
     if (!podeContinuar()) return;
     if (!codigo) {
-      setCodigo(`#${Math.floor(Math.random() * 10000).toString().padStart(4, "0")}`);
+      setCodigo(sortearCodigo());
     }
     setConcluido(false);
     setTimeout(() => rolarPara("area-finalizacao"), 100);
@@ -120,10 +98,11 @@ export default function Home() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           // Envia apenas a estrutura, o servidor calcula o valor
-          itens: itens.map(({ tipo, quantidade }) => ({ tipo, quantidade })),
+          itens: pedidos,
           nome: cliente.nome,
           email: cliente.email,
           cpf: cliente.cpf,
+          endereco: cliente.endereco,
           pedido: codigo,
         }),
       });
@@ -169,9 +148,9 @@ export default function Home() {
     let statusMsg: string;
     let textoIntro: string;
 
-    if (qtdBotoes > LIMITE_AUTOMATICO) {
+    if (qtdUnidades > LIMITE_AUTOMATICO) {
       statusMsg = "📦 PEDIDO GRANDE: Aguardando confirmação de estoque/prazo.";
-      textoIntro = `Olá! Preciso de uma GRANDE QUANTIDADE (${qtdBotoes} un). Gostaria de confirmar prazo e estoque.`;
+      textoIntro = `Olá! Preciso de uma GRANDE QUANTIDADE (${qtdUnidades} un). Gostaria de confirmar prazo e estoque.`;
     } else if (tipoEntrega === "entrega") {
       statusMsg = "🚚 PEDIDO COM ENTREGA: Aguardando cálculo de frete.";
       textoIntro = `Olá! Gostaria de encomendar com ENTREGA para: ${cliente.endereco}.`;
@@ -183,10 +162,8 @@ export default function Home() {
       textoIntro = "Olá! Gere meu pedido para retirada, aguardo instruções de pagamento.";
     }
 
-    if (temPersonalizado) statusMsg += " + Artes enviadas no Formulário.";
-
-    const linhas = itens.map((item) => `📦 ${item.nome}\n   └ Qtd: ${item.quantidade} ${item.tipo === "surpresa" ? "Kits" : "un."}\n   └ ${item.detalhes}`);
-    const mensagem = `*NOVO PEDIDO: ${codigo}* 🚀\n${textoIntro}\n\n*Cliente:* ${cliente.nome}\n*Local:* ${cliente.endereco} (${tipoEntrega === "entrega" ? "Entrega" : "Retirada"})\n\n${linhas.join("\n\n")}\n\n💰 *Valor Produtos: ${formatarReais(total)}* (Sem frete)\n--------------------\n*Status:* ${statusMsg}`;
+    const linhas = itens.map((item) => `📦 ${descreverItem(item.pedido)}${item.imagem ? `\n   └ Imagem enviada pelo site: ${item.imagem.id}` : ""}`);
+    const mensagem = `*NOVO PEDIDO: ${codigo}* 🚀\n${textoIntro}\n\n*Cliente:* ${cliente.nome}\n*Local:* ${cliente.endereco} (${tipoEntrega === "entrega" ? "Entrega" : "Retirada"})\n\n${linhas.join("\n\n")}\n\n💰 *Valor Produtos: ${formatarReais(total)}* (Sem frete)\n🚚 ${previsaoEntrega}\n--------------------\n*Status:* ${statusMsg}`;
 
     window.open(`https://api.whatsapp.com/send?phone=${NUMERO_WHATSAPP}&text=${encodeURIComponent(mensagem)}`, "_blank");
     setConcluido(true);
@@ -208,7 +185,7 @@ export default function Home() {
         )}
       </div>
 
-      <Navbar qtdItens={qtdBotoes} aoAbrirCarrinho={() => rolarPara(itens.length ? "carrinho" : "produtos")} />
+      <Navbar qtdItens={qtdUnidades} aoAbrirCarrinho={() => rolarPara(itens.length ? "carrinho" : "produtos")} />
 
       <header className="relative pt-28 md:pt-32 pb-16 md:pb-20 px-4 bg-gradient-to-b from-[#FFFBF0] to-[#FAFAFA]">
         <div className="max-w-4xl mx-auto text-center mb-10">
@@ -216,7 +193,7 @@ export default function Home() {
             Faça sua <span className="text-transparent bg-clip-text bg-gradient-to-r from-brandRed to-orange-500">Encomenda</span>
           </h2>
           <p className="text-lg text-gray-500 font-medium max-w-xl mx-auto">
-            Buttons personalizados ou caixinhas surpresa. Preencha seus dados para começar.
+            Buttons, chaveiros, pixel art, cadernos e cadernetas personalizados. Preencha seus dados para começar.
           </p>
         </div>
 
@@ -224,15 +201,15 @@ export default function Home() {
           <div className="absolute -top-4 left-1/2 transform -translate-x-1/2 whitespace-nowrap bg-gray-900 text-white px-4 py-1 rounded-full text-xs font-bold uppercase tracking-widest shadow-lg">Dados do Pedido</div>
           <DadosCliente cliente={cliente} aoMudar={setCliente} />
           {itens.length > 0 && (
-            <Carrinho itens={itens} aoMudarQuantidade={carrinho.mudarQuantidade} aoRemover={carrinho.remover} aoFinalizar={gerarProtocolo} />
+            <Carrinho itens={itens} previsaoEntrega={previsaoEntrega} aoMudarQuantidade={carrinho.mudarQuantidade} aoRemover={carrinho.remover} aoFinalizar={gerarProtocolo} />
           )}
         </div>
       </header>
 
-      <main id="produtos" className="max-w-5xl mx-auto px-4 pb-20 scroll-mt-24">
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-8 items-start">
-          {produtos.map((produto) => (
-            <ProdutoCard key={produto.id} produto={produto} aoComprar={adicionarAoCarrinho} aoErro={(msg) => mostrarAviso(msg, "erro")} />
+      <main id="produtos" className="max-w-6xl mx-auto px-4 pb-20 scroll-mt-24">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6 items-start">
+          {PRODUTOS_IDS.map((id) => (
+            <ProdutoCard key={id} produto={PRODUTOS[id]} aoComprar={adicionarAoCarrinho} aoErro={(msg) => mostrarAviso(msg, "erro")} />
           ))}
         </div>
       </main>
@@ -250,8 +227,10 @@ export default function Home() {
               concluido={concluido}
               tipoEntrega={tipoEntrega}
               modoOrcamento={modoOrcamento}
-              temPersonalizado={temPersonalizado}
-              qtdBotoes={qtdBotoes}
+              faltaImagem={faltaImagem}
+              resumo={itens.map((item) => ({ id: item.id, texto: descreverItem(item.pedido), subtotal: calcularSubtotal(item.pedido, pedidos) }))}
+              previsaoEntrega={previsaoEntrega}
+              qtdUnidades={qtdUnidades}
               total={total}
               pix={pix}
               carregandoPix={carregandoPix}
